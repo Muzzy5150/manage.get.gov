@@ -32,7 +32,7 @@ from django.db.models import (
     OuterRef,
     Subquery,
 )
-from django.db.models.functions import Concat, Coalesce, Cast
+from django.db.models.functions import Concat, Coalesce, Cast, Lower
 from django.db.models.fields import DateField
 
 from django_fsm import get_available_FIELD_transitions, FSMField
@@ -42,7 +42,7 @@ from django.http import HttpResponseRedirect
 from django.shortcuts import redirect, get_object_or_404
 from django.urls import reverse
 from django.utils.safestring import mark_safe
-from django.utils.html import format_html, escape
+from django.utils.html import format_html, format_html_join, escape
 from django.utils.translation import gettext_lazy as _
 from django.utils.dateparse import parse_datetime
 
@@ -5145,16 +5145,28 @@ class DomainInformationInline(admin.StackedInline):
     autocomplete_fields = copy.deepcopy(DomainInformationAdmin.autocomplete_fields)
 
     def get_domain_managers(self, obj):
-        user_domain_roles = UserDomainRole.objects.filter(domain=obj.domain)
-        user_ids = user_domain_roles.values_list("user_id", flat=True)
-        domain_managers = User.objects.filter(id__in=user_ids)
-        return domain_managers
+        # Direct assignments and retrieved legacy invitations have no role status.
+        manager_roles = UserDomainRole.objects.filter(
+            Q(status=UserDomainRole.Status.ACCEPTED) | Q(status__isnull=True),
+            domain_id=obj.domain_id,
+            role=UserDomainRole.Roles.MANAGER,
+        )
+        return User.objects.filter(pk__in=manager_roles.values("user_id"))
 
     def get_domain_invitations(self, obj):
-        domain_invitations = DomainInvitation.objects.filter(
-            domain=obj.domain, status=DomainInvitation.DomainInvitationStatus.INVITED
+        """Return pending email addresses across both invitation models, without duplicates."""
+        legacy_invitations = DomainInvitation.objects.filter(
+            domain_id=obj.domain_id, status=DomainInvitation.DomainInvitationStatus.INVITED
         )
-        return domain_invitations
+        role_invitations = UserDomainRole.objects.filter(
+            domain_id=obj.domain_id,
+            role=UserDomainRole.Roles.MANAGER,
+            status=UserDomainRole.Status.INVITED,
+            email__isnull=False,
+        ).exclude(email="")
+        return legacy_invitations.values_list(Lower("email"), flat=True).union(
+            role_invitations.values_list(Lower("email"), flat=True)
+        )
 
     def domain_managers(self, obj):
         """Get domain managers for the domain, unpack and return an HTML block."""
@@ -5182,18 +5194,16 @@ class DomainInformationInline(admin.StackedInline):
 
     def invited_domain_managers(self, obj):
         """Get emails which have been invited to the domain, unpack and return an HTML block."""
-        domain_invitations = self.get_domain_invitations(obj)
-        if not domain_invitations:
+        emails = self.get_domain_invitations(obj)
+        if not emails:
             return "No invited domain managers found."
 
-        domain_invitation_details = "<table><thead><tr><th>Email</th><th>Status</th>" + "</tr></thead><tbody>"
-        for domain_invitation in domain_invitations:
-            domain_invitation_details += "<tr>"
-            domain_invitation_details += f"<td>{escape(domain_invitation.email)}</td>"
-            domain_invitation_details += f"<td>{escape(domain_invitation.status.capitalize())}</td>"
-            domain_invitation_details += "</tr>"
-        domain_invitation_details += "</tbody></table>"
-        return format_html(domain_invitation_details)
+        rows = format_html_join(
+            "", "<tr><td>{}</td><td>{}</td></tr>", ((email, UserDomainRole.Status.INVITED.label) for email in emails)
+        )
+        return format_html(
+            "<table><thead><tr><th>Email</th><th>Status</th></tr></thead><tbody>{}</tbody></table>", rows
+        )
 
     invited_domain_managers.short_description = "Invited domain managers"  # type: ignore
 

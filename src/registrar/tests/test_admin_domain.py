@@ -20,6 +20,7 @@ from registrar.models import (
 from registrar.models.federal_agency import FederalAgency
 from registrar.models.public_contact import PublicContact
 from registrar.models.user_domain_role import UserDomainRole
+from registrar.services.invitation_service import accept_domain_invitation
 from registrar.utility.constants import BranchChoices
 from registrar.utility.errors import DnsHostingError, DnsHostingErrorCodes
 from .common import (
@@ -662,51 +663,104 @@ class TestDomainInformationInline(MockEppLib):
         self.assertIn("Arnold Poopy", domain_managers)
         self.assertIn("poopy@gov.gov", domain_managers)
 
+    def test_domain_managers_display_only_active_memberships(self):
+        domain = Domain.objects.create(name="manager-membership.example")
+        domain_info = DomainInformation.objects.create(domain=domain, requester=self.staffuser)
+        for label, status in (
+            ("direct", None),
+            ("accepted", UserDomainRole.Status.ACCEPTED),
+            ("pending", UserDomainRole.Status.INVITED),
+            ("rejected", UserDomainRole.Status.REJECTED),
+            ("expired", UserDomainRole.Status.EXPIRED),
+        ):
+            user = User.objects.create(username=label, email=f"{label}@example.com")
+            UserDomainRole.objects.create(
+                user=user, email=user.email, domain=domain, role=UserDomainRole.Roles.MANAGER, status=status
+            )
+
+        inline = self.admin.inlines[0](self.admin.model, self.admin.admin_site)
+        for invitations_enabled in (False, True):
+            with self.subTest(invitations_enabled=invitations_enabled), override_flag(
+                "user_domain_role_invitations", active=invitations_enabled
+            ):
+                with self.assertNumQueries(1):
+                    managers = inline.domain_managers(domain_info)
+                self.assertIn("direct@example.com", managers)
+                self.assertIn("accepted@example.com", managers)
+                for label in ("pending", "rejected", "expired"):
+                    self.assertNotIn(f"{label}@example.com", managers)
+
+        invitations = inline.invited_domain_managers(domain_info)
+        self.assertInHTML("<tr><td>pending@example.com</td><td>Invited</td></tr>", invitations)
+        for label in ("direct", "accepted", "rejected", "expired"):
+            self.assertNotIn(f"{label}@example.com", invitations)
+
+    def test_invited_domain_managers_display_pending_invitations_across_flags(self):
+        domain = Domain.objects.create(name="pending-managers.example")
+        domain_info = DomainInformation.objects.create(domain=domain, requester=self.staffuser)
+        pending_user = User.objects.create(username="pending-account", email="pending-account@example.com")
+        UserDomainRole.objects.create(
+            domain=domain,
+            role=UserDomainRole.Roles.MANAGER,
+            status=UserDomainRole.Status.INVITED,
+            email=pending_user.email,
+            user=pending_user,
+        )
+        UserDomainRole.objects.create(
+            domain=domain,
+            role=UserDomainRole.Roles.MANAGER,
+            status=UserDomainRole.Status.INVITED,
+            email="new-invitee@example.com",
+        )
+        for email, status in (
+            ("NEW-INVITEE@example.com", DomainInvitation.DomainInvitationStatus.INVITED),
+            ("legacy-only@example.com", DomainInvitation.DomainInvitationStatus.INVITED),
+            ("canceled@example.com", DomainInvitation.DomainInvitationStatus.CANCELED),
+            ("retrieved@example.com", DomainInvitation.DomainInvitationStatus.RETRIEVED),
+            ("expired@example.com", DomainInvitation.DomainInvitationStatus.EXPIRED),
+        ):
+            DomainInvitation.objects.create(domain=domain, email=email, status=status)
+
+        inline = self.admin.inlines[0](self.admin.model, self.admin.admin_site)
+        for legacy_enabled, current_enabled in ((False, False), (False, True), (True, False), (True, True)):
+            with (
+                self.subTest(legacy_enabled=legacy_enabled, current_enabled=current_enabled),
+                override_flag("legacy_invitations", active=legacy_enabled),
+                override_flag("user_domain_role_invitations", active=current_enabled),
+            ):
+                with self.assertNumQueries(1):
+                    invitations = inline.invited_domain_managers(domain_info)
+                for email in ("pending-account@example.com", "new-invitee@example.com", "legacy-only@example.com"):
+                    self.assertInHTML(f"<tr><td>{email}</td><td>Invited</td></tr>", invitations, count=1)
+                self.assertEqual(invitations.lower().count("new-invitee@example.com"), 1)
+                for label in ("canceled", "retrieved", "expired"):
+                    self.assertNotIn(f"{label}@example.com", invitations)
+
     @less_console_noise_decorator
-    def test_invited_domain_managers_display(self):
-        """Tests the custom invited domain managers field"""
-        admin_user_1 = User.objects.create(
-            username="testuser1",
-            first_name="Gerald",
-            last_name="Meoward",
-            email="meoward@gov.gov",
+    @override_flag("legacy_invitations", active=False)
+    @override_flag("user_domain_role_invitations", active=True)
+    def test_current_invitation_moves_to_active_managers_after_acceptance(self):
+        domain = Domain.objects.create(name="invitation-lifecycle.example")
+        DomainInformation.objects.create(domain=domain, requester=self.staffuser)
+        url = reverse("admin:registrar_domain_change", args=[domain.pk])
+        response = self.client.get(url)
+        self.assertContains(response, "No domain managers found.")
+        self.assertContains(response, "No invited domain managers found.")
+
+        email = "invitation-lifecycle@example.com"
+        UserDomainRole.objects.create(
+            domain=domain, role=UserDomainRole.Roles.MANAGER, status=UserDomainRole.Status.INVITED, email=email
         )
+        response = self.client.get(url)
+        self.assertContains(response, f"<tr><td>{email}</td><td>Invited</td></tr>")
+        self.assertContains(response, "No domain managers found.")
 
-        domain_request = completed_domain_request(
-            status=DomainRequest.DomainRequestStatus.IN_REVIEW, user=self.staffuser, name="fake.gov"
-        )
-        domain_request.approve()
-        _domain_info = DomainInformation.objects.filter(domain=domain_request.approved_domain).get()
-        domain = Domain.objects.filter(domain_info=_domain_info).get()
-
-        # domain, _ = Domain.objects.get_or_create(name="fake.gov", state=Domain.State.READY)
-        UserDomainRole.objects.get_or_create(user=admin_user_1, domain=domain, role=UserDomainRole.Roles.MANAGER)
-
-        admin_user_2 = User.objects.create(
-            username="testuser2",
-            first_name="Arnold",
-            last_name="Poopy",
-            email="poopy@gov.gov",
-        )
-
-        UserDomainRole.objects.get_or_create(user=admin_user_2, domain=domain, role=UserDomainRole.Roles.MANAGER)
-
-        # Get the first inline (DomainInformationInline)
-        inline_instance = self.admin.inlines[0](self.admin.model, self.admin.admin_site)
-
-        # Call the domain_managers method
-        domain_managers = inline_instance.domain_managers(domain.domain_info)
-        # domain_managers = self.admin.get_inlinesdomain_managers(self.domain)
-
-        self.assertIn(
-            f'<a href="/admin/registrar/user/{admin_user_1.pk}/change/">testuser1</a>',
-            domain_managers,
-        )
-        self.assertIn("Gerald Meoward", domain_managers)
-        self.assertIn("meoward@gov.gov", domain_managers)
-        self.assertIn(f'<a href="/admin/registrar/user/{admin_user_2.pk}/change/">testuser2</a>', domain_managers)
-        self.assertIn("Arnold Poopy", domain_managers)
-        self.assertIn("poopy@gov.gov", domain_managers)
+        user = User.objects.create(username="invitation-lifecycle", first_name="Test", last_name="Invitee", email=email)
+        accept_domain_invitation(user, domain)
+        response = self.client.get(url)
+        self.assertContains(response, reverse("admin:registrar_user_change", args=[user.pk]))
+        self.assertContains(response, email)
+        self.assertContains(response, "No invited domain managers found.")
 
 
 class TestDomainInvitationAdmin(TestCase):
